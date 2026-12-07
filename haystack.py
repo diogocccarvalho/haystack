@@ -13,6 +13,9 @@ Usage:
   haystack.py new-note <dir> <name> ["Title"] [--dry-run]
   haystack.py learn "<query>" <path>   # teach a correction
   haystack.py review <text>            # interactive feedback loop
+  haystack.py resolve <file> [args...]  # run the note's `script:` (needs eval: yes)
+                                       #   [--materialize] write output into the note
+                                       #   [--no-cache]    bypass resolve cache
   haystack.py recent [n] [op]          # last n logged events (query/append/...)
   haystack.py clusters                 # semantic cluster pass output (labels+members)
   haystack.py aliases                  # mine nickname candidates per folder
@@ -29,6 +32,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +73,18 @@ EMBD_MODEL = _cfg["embeddings"].get("model", "")
 QA_FILE = Path(_cfg["audit"]["qa_file"]).expanduser()
 LOG_DIR = DB.parent
 DATE = time.strftime("%Y-%m-%d")
+
+# scripted notes: a note may declare `script:` in frontmatter and be resolved on
+# demand (CLI `resolve`, API /resolve). Never on the /query path — retrieval
+# stays pure. Output is opaque: haystack transports stdout, never parses it.
+_EXEC = _cfg.get("exec", {})
+EXEC_ENABLE = bool(_EXEC.get("enable", True))
+EXEC_INTERPRETERS = [str(x) for x in _EXEC.get("interpreters", ["python3", "bash"])]
+EXEC_TIMEOUT = float(_EXEC.get("timeout", 10))
+EXEC_ALLOW_DIRS = [Path(x).expanduser().resolve()
+                   for x in _EXEC.get("allow_dirs", [str(VAULT)])]
+INTERP_BY_EXT = {".py": "python3", ".sh": "bash"}
+MAX_CAPTURE = 256 * 1024  # stdout/stderr cap: a chatty script must not bloat the index/db
 
 
 def embed(texts):
@@ -187,6 +203,19 @@ def chunks_of(path, rel=None):
         if h != "(title)":
             txt = (ctx + "\n" + txt)[:1000]
         final.append((h, txt))
+    # scripted notes: `asks:` is the question surface. A handler's answer is
+    # computed, so the wording that must retrieve the note does not exist
+    # anywhere in the body — the author declares it here and it becomes its own
+    # indexable chunk. No chunk is added when the key is absent (byte-identical
+    # chunking for the existing corpus).
+    if path.suffix == ".md":
+        asks = _fm_parse(t).get("asks") or []
+        if isinstance(asks, str):
+            asks = [asks]
+        asks = [str(x).strip() for x in asks if str(x).strip()]
+        if asks:
+            qtext = "Questions this note answers: " + "; ".join(asks)
+            final.append(("(asks)", (ctx + "\n" + qtext)[:1000]))
     return final  # BGE ctx=512 tok
 
 
@@ -296,6 +325,8 @@ def connect():
     con.execute("CREATE INDEX IF NOT EXISTS ix_e ON events(ts)")
     con.execute("CREATE TABLE IF NOT EXISTS clusters(path TEXT, cid INTEGER)")
     con.execute("CREATE TABLE IF NOT EXISTS cluster_meta(cid INTEGER, label TEXT, centroid BLOB)")
+    con.execute("""CREATE TABLE IF NOT EXISTS resolve_cache(
+        key TEXT PRIMARY KEY, path TEXT, stdout TEXT, stderr TEXT, exit INTEGER, ts REAL)""")
     return con
 
 
@@ -993,6 +1024,242 @@ def set_frontmatter(file_ref, kv, dry=False):
     print(f"{file_ref}: {key}={val}")
 
 
+class ResolveError(RuntimeError):
+    """A scripted note refused to run (missing script, no eval grant, unsafe path)."""
+
+
+def _fm_parse(text):
+    """Minimal frontmatter reader — stdlib only, no yaml dependency.
+
+    Scalars stay strings; `key: [a, b]` and `key:` + `- item` blocks become
+    list[str]. Anything unparseable is ignored rather than fatal: a broken
+    `asks:` must never cost you the index."""
+    if not text.startswith("---"):
+        stripped = text.lstrip("\ufeff")     # BOM-prefixed notes resolve too
+        if not stripped.startswith("---"):
+            return {}
+        text = stripped
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return {}
+    fm, cur = {}, None
+    for ln in parts[1].splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("- ") and cur:
+            if not isinstance(fm.get(cur), list):
+                fm[cur] = []
+            fm[cur].append(s[2:].strip().strip("\"'"))
+            continue
+        if ":" not in s:
+            continue
+        k, v = s.split(":", 1)
+        cur = k.strip()
+        v = v.strip()
+        if not v:
+            fm[cur] = []
+        elif v.startswith("[") and v.endswith("]"):
+            fm[cur] = [x.strip().strip("\"'") for x in v[1:-1].split(",") if x.strip()]
+        else:
+            fm[cur] = v.strip("\"'")
+    return fm
+
+
+def frontmatter_of(p):
+    try:
+        return _fm_parse(p.read_text(errors="replace"))
+    except OSError:
+        return {}
+
+
+def _inside(path, root):
+    path, root = Path(path).resolve(), Path(root).resolve()
+    return path == root or str(path).startswith(str(root) + os.sep)
+
+
+def _exec_roots():
+    return EXEC_ALLOW_DIRS or [VAULT.resolve()]
+
+
+def _cache_ttl(val):
+    """`cache:` frontmatter -> ttl seconds (0.0 = hash-keyed, no expiry)."""
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s in ("", "no", "false", "off", "0", "none"):
+        return None
+    if s in ("yes", "true", "on", "always", "forever"):
+        return 0.0
+    try:
+        return max(float(s), 0.0)
+    except ValueError:
+        return 0.0
+
+
+def _cache_key(script_bytes, args, extras):
+    """knitr's lesson: the key must cover what the script actually reads.
+    Script content + argv + the declared `cache_extra:` inputs (mtime+size)."""
+    h = hashlib.sha256(script_bytes)
+    for a in args:
+        h.update(b"\0" + str(a).encode())
+    for f in extras:
+        try:
+            st = Path(f).stat()
+            h.update(f"\0{f}:{st.st_mtime_ns}:{st.st_size}".encode())
+        except OSError:
+            h.update(f"\0{f}:missing".encode())
+    return h.hexdigest()
+
+
+def _clip(s):
+    if len(s) <= MAX_CAPTURE:
+        return s
+    return s[:MAX_CAPTURE] + f"\n[truncated at {MAX_CAPTURE // 1024} KiB by haystack]"
+
+
+def _materialize(con, p, out, key):
+    """Write the answer back into the note between markers (org's #+RESULTS:).
+    The answer then becomes ordinary indexed text: retrievable with no
+    execution on the query path."""
+    body = out["stdout"].rstrip("\n")
+    if out["stderr"].strip():
+        body += ("\n" if body else "") + "stderr: " + out["stderr"].strip()
+    block = (f"<!-- hs:result hash={key[:12]} at={time.strftime('%Y-%m-%d %H:%M')} "
+             f"exit={out['exit']} -->\n{body}\n<!-- /hs:result -->")
+    try:
+        txt = p.read_text(errors="replace")
+        pat = re.compile(r"(?s)<!-- hs:result\b.*?<!-- /hs:result -->")
+        new = pat.sub(lambda _m: block, txt, count=1) if pat.search(txt) \
+            else txt.rstrip("\n") + "\n\n" + block + "\n"
+        p.write_text(new)
+        index_one(con, p)
+    except OSError as e:
+        raise ResolveError(f"{rel_of(p)}: cannot materialize ({e})") from e
+
+
+def resolve_note(con, file_ref, args=(), materialize=False, use_cache=True, dry=False):
+    """Run a note's declared script and return its output, unparsed.
+
+    Contract: `script:`, `eval: yes`, optional `interpreter:`, `args:`,
+    `timeout:`, `cache:`, `cache_extra:`. stdout is the answer, whatever the
+    author decided an answer looks like — haystack never types or re-renders it.
+    """
+    if not EXEC_ENABLE:
+        raise ResolveError("scripted notes disabled in config ([exec] enable = false)")
+    p = real_path(file_ref)
+    if not p.is_file():
+        raise ResolveError(f"{file_ref}: not found")
+    roots = _exec_roots()
+    if not any(_inside(p, r) for r in roots):
+        raise ResolveError(f"{file_ref}: note is outside allow_dirs")
+
+    fm = frontmatter_of(p)
+    script_rel = fm.get("script")
+    if not isinstance(script_rel, str) or not script_rel.strip():
+        raise ResolveError(f"{file_ref}: no `script:` declared in frontmatter")
+    if str(fm.get("eval", "")).lower() not in ("yes", "true", "always"):
+        raise ResolveError(f"{file_ref}: eval not granted — add `eval: yes` to the frontmatter")
+
+    # script path: relative to the note first, then the vault root (a shared
+    # `scripts/` dir referenced from many notes). Absolute paths only work if
+    # they are already inside an allow_dir.
+    raw = Path(str(script_rel)).expanduser()
+    cands = [raw] if raw.is_absolute() else [p.parent / raw, VAULT / raw]
+    sp, outside = None, None
+    for c in cands:
+        c = c.resolve()
+        if not any(_inside(c, r) for r in roots):
+            outside = outside or c
+            continue
+        if c.is_file():
+            sp = c
+            break
+    if sp is None:
+        if outside is not None:
+            raise ResolveError(f"{file_ref}: script {script_rel} resolves outside allow_dirs")
+        raise ResolveError(f"{file_ref}: script {script_rel} not found")
+    interp = str(fm.get("interpreter") or INTERP_BY_EXT.get(sp.suffix, "")).strip()
+    if not interp:
+        raise ResolveError(f"{file_ref}: no interpreter for {sp.suffix} — set `interpreter:`")
+    if interp not in EXEC_INTERPRETERS:
+        raise ResolveError(f"{file_ref}: interpreter {interp!r} not in [exec] interpreters "
+                           f"{EXEC_INTERPRETERS}")
+    try:
+        timeout = float(fm.get("timeout") or EXEC_TIMEOUT)
+    except (TypeError, ValueError):
+        timeout = EXEC_TIMEOUT
+
+    dflt = fm.get("args") or []
+    if isinstance(dflt, str):
+        dflt = [dflt]
+    argv = [interp, str(sp), *[str(x) for x in dflt], *[str(a) for a in args]]
+
+    extras = fm.get("cache_extra") or []
+    if isinstance(extras, str):
+        extras = [extras]
+    xpaths = [(p.parent / str(x)).resolve() for x in extras]
+    try:
+        key = _cache_key(sp.read_bytes(), argv[1:], xpaths)
+    except OSError as e:
+        raise ResolveError(f"{file_ref}: cannot read script ({e})") from e
+
+    rel, srel = str(rel_of(p)), str(rel_of(sp))
+    ttl = _cache_ttl(fm.get("cache"))
+    if dry:
+        print(f"[dry-run] would run in {p.parent}:\n  {' '.join(argv)}"
+              f"\n  cache={'off' if ttl is None else ('hash-keyed' if ttl <= 0 else f'{ttl:g}s')}")
+        return {"path": rel, "dry_run": True, "argv": argv}
+
+    if use_cache and ttl is not None:
+        row = con.execute("SELECT stdout, stderr, exit, ts FROM resolve_cache WHERE key=?",
+                          (key,)).fetchone()
+        if row and (ttl <= 0 or time.time() - row[3] <= ttl):
+            out = {"path": rel, "stdout": row[0], "stderr": row[1], "exit": row[2],
+                   "ms": 0.0, "cached": True, "computed_at": row[3], "script": srel}
+            if materialize:
+                _materialize(con, p, out, key)
+            return out
+
+    t0 = time.time()
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+           "HOME": str(p.parent),          # the note's dir, not the real home
+           "LANG": os.environ.get("LANG", "C.UTF-8")}
+    # new session per run: on timeout the whole process group dies, so a script
+    # that spawned children cannot leave them running behind us
+    try:
+        pr = subprocess.Popen(argv, cwd=str(p.parent), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env=env,
+                              start_new_session=True)  # argv list: never shell=True
+    except OSError as e:
+        raise ResolveError(f"{file_ref}: cannot start {interp} ({e})") from e
+    try:
+        so, se = pr.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(pr.pid, signal.SIGKILL)
+        except OSError:
+            pr.kill()
+        pr.communicate()
+        out = {"path": rel, "stdout": "", "stderr": f"timeout after {timeout:g}s",
+               "exit": 124, "ms": round((time.time() - t0) * 1000, 1), "cached": False,
+               "computed_at": time.time(), "script": srel, "timed_out": True}
+        log_event(con, "resolve", rel, f"timeout {timeout:g}s {srel}")
+        return out
+
+    out = {"path": rel, "stdout": _clip(so), "stderr": _clip(se),
+           "exit": pr.returncode, "ms": round((time.time() - t0) * 1000, 1),
+           "cached": False, "computed_at": time.time(), "script": srel}
+    if use_cache and ttl is not None:
+        con.execute("INSERT OR REPLACE INTO resolve_cache VALUES(?,?,?,?,?,?)",
+                    (key, rel, out["stdout"], out["stderr"], out["exit"], out["computed_at"]))
+        con.commit()
+    log_event(con, "resolve", rel, f"exit={pr.returncode} {len(so)}b {srel}")
+    if materialize:
+        _materialize(con, p, out, key)
+    return out
+
+
 def new_note(dirrel, name, title=None, dry=False):
     if "/" in name or "\\" in name or ".." in name or not name.strip():
         sys.exit(f"invalid note name: {name!r}")
@@ -1533,6 +1800,21 @@ def main():
         eval_run(con, a[1] if len(a) > 1 else None)
     elif cmd == "aliases":
         mine_aliases(con)
+    elif cmd == "resolve":
+        flags = [x for x in a[1:] if x.startswith("--")]
+        rest = [x for x in a[1:] if not x.startswith("--")]
+        if not rest:
+            sys.exit("resolve: usage: resolve <file> [args...] [--materialize] [--no-cache]")
+        try:
+            out = resolve_note(con, rest[0], rest[1:],
+                               materialize="--materialize" in flags,
+                               use_cache="--no-cache" not in flags, dry=dry)
+        except ResolveError as e:
+            print(json.dumps({"error": str(e)}))
+            sys.exit(2)
+        print(json.dumps(out, indent=2))
+        if out.get("timed_out"):
+            sys.exit(124)
     elif cmd == "audit":
         audit(con)
     else:
