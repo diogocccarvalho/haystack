@@ -44,6 +44,8 @@ from pathlib import Path
 
 import numpy as np
 
+__version__ = "0.1.0"  # single source of truth; surfaced by /health
+
 def _default_cfg():
     # New installs use ~/.config/haystack (setup.sh); legacy installs keep
     # ~/.config/notes-router working. First existing wins.

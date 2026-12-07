@@ -2,7 +2,7 @@
 """haystack HTTP API — same ops as the CLI, for agents and integrations.
 
 Stdlib only. Endpoints:
-  GET  /health                 -> {"ok": true, "chunks": N}
+  GET  /health                 -> {"ok": true, "chunks": N, "version": "x.y.z"}
   POST /query   {"q": str, "k": int=5}      -> [{"path","heading","score","snippet"}]
   POST /find    {"q": str}                  -> {"path": "..."}
   POST /append  {"file","heading","text","dry_run":false}
@@ -56,7 +56,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             con = nr.connect()
             n = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-            self._send(200, {"ok": True, "chunks": n})
+            self._send(200, {"ok": True, "chunks": n, "version": nr.__version__})
         else:
             self._send(404, {"error": "not found"})
 

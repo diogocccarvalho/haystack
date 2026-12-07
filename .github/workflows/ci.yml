@@ -38,3 +38,5 @@ jobs:
           curl -sf http://127.0.0.1:8082/health
       - name: run sim suite
         run: python3 tests/sim.py
+      - name: run scripted-notes suite
+        run: python3 tests/resolve.py
