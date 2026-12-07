@@ -48,3 +48,14 @@ qa_file = "~/.config/haystack/qa.json"
 enable = false
 # weight = 0.001
 # k = 0               # 0 = auto (sqrt of file count)
+
+[exec]
+# Scripted notes: `resolve` / POST /resolve run a note's frontmatter `script:`.
+# Never on the query path — retrieval stays pure. Each note also needs
+# `eval: yes`; this section is the outer gate + the rails around the child.
+enable = true
+interpreters = ["python3", "bash"]      # allowlist; anything else is refused
+timeout = 10                            # seconds, per-note override with `timeout:`
+# allow_dirs = ["~/notes"]              # executable roots (default: the vault)
+# NOTE: cwd is the note's directory and HOME points there too, so a script
+# cannot wander off the note it belongs to by accident.

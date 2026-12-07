@@ -13,6 +13,10 @@ Stdlib only. Endpoints:
   POST /review  {"q","path"}                 -> teach (learn + index log); path may be a
                                                 candidate number from the first call
   POST /reindex {}
+  POST /resolve {"path","args":[],"materialize":false,"no_cache":false}
+                                            -> {stdout,stderr,exit,ms,cached,computed_at}
+                                               runs the note's frontmatter `script:`
+                                               (needs `eval: yes`); output opaque
 Auth: optional bearer token — set [api] token = "..." in config.toml.
 
 Usage: python3 server.py [--port 8083]
@@ -58,7 +62,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         # serialize: shared caches + LEARNED_FILE mutate inside handlers;
-        # two concurrent /learn writes would lose one update
+        # two concurrent /learn writes would lose one update.
+        # /resolve is exempt: a note script can legitimately run for seconds and
+        # must not stall /query for every other caller. It only touches its own
+        # resolve_cache rows (unique keys) on its own connection.
+        if self.path == "/resolve":
+            return self._do_post()
         with LOCK:
             return self._do_post()
 
@@ -127,6 +136,21 @@ class Handler(BaseHTTPRequestHandler):
                     p = paths[int(top[idx])]
                 nr.learn(con, qtext, p)
                 self._send(200, {"ok": True, "taught": {"q": qtext, "path": p}})
+            elif self.path == "/resolve":
+                # run the note's declared script; output is opaque to haystack
+                p = str(body.get("path", "")).strip()
+                if not p:
+                    self._send(400, {"error": "empty path"}); return
+                args = body.get("args") or []
+                if not isinstance(args, list):
+                    self._send(400, {"error": "args must be a list"}); return
+                try:
+                    out = nr.resolve_note(con, p, [str(a) for a in args],
+                                          materialize=bool(body.get("materialize")),
+                                          use_cache=not body.get("no_cache"))
+                except nr.ResolveError as e:
+                    self._send(400, {"error": str(e)}); return
+                self._send(200, out)
             elif self.path == "/aliases":
                 out = nr.mine_aliases(con)
                 self._send(200, [{"folder": f, "candidates": c} for f, c in out])

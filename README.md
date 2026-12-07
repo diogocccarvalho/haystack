@@ -106,6 +106,46 @@ Same engine, second index for external technical docs. Copy
 `docs-router.toml.example`, set `[vault]` to the docs folder + a fresh index
 db — e.g. llama.cpp questions answered from `~/src/llama.cpp/docs` directly.
 
+## Scripted notes
+
+A note can carry a handler: `script:` in frontmatter, plus `eval: yes`. `resolve`
+runs it and hands back stdout verbatim — a table, a number, `true`/`false`,
+whatever the author decided an answer is. haystack does not parse, type or
+re-render the output, and **`/query` never executes anything**.
+
+```markdown
+---
+title: "Project X package name"
+script: scripts/pkg_name.py      # note-relative, else vault-relative
+eval: yes                        # required: running code is always explicit
+cache: yes                       # hash-keyed; or a ttl in seconds, or no
+cache_extra: ["vars.yaml"]       # files hashed into the cache key
+asks: ["what package does project x use", "project x artifact id"]
+---
+```
+
+```bash
+haystack.py resolve "Project X package name"            # {"stdout": "...", "exit": 0, ...}
+haystack.py resolve "Project X package name" --materialize
+```
+
+`--materialize` writes the answer back into the note between
+`<!-- hs:result hash=... -->` / `<!-- /hs:result -->` markers and reindexes that
+one file, so the computed answer becomes ordinary searchable text (org-babel's
+`#+RESULTS:`). Do that from a cron/unit and retrieval returns fresh answers with
+zero execution on the query path.
+
+`asks:` exists because a computed answer is not in the note body: without a
+question surface the note has nothing for retrieval to match. Declare the
+phrasings you would actually type; `learn` grows them over time.
+
+Rails: interpreter allowlist + `allow_dirs` + `eval: yes` per note, argv list
+(no shell), note's directory as cwd, stripped env, timeout, output cap. Every run
+is logged to `events`. Disable the whole feature with `[exec] enable = false`.
+
+API: `POST /resolve {"path", "args": [], "materialize": false}` — served outside
+the global request lock so a slow script cannot stall `/query`.
+
 ## Design notes
 
 - Vault-agnostic: your layout, your conventions, one `config.toml`. No schema.
